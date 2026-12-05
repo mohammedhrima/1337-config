@@ -2311,6 +2311,334 @@ def cmd_repo(args: list) -> int:
 
 
 # --------------------------------------------------------------------------
+# Virtual machines: cloud images under $GOINFRE/vms, reached with ssh <name>
+# --------------------------------------------------------------------------
+
+VM_PREFIX = "1337-"                       # VirtualBox name = prefix + ssh name
+VM_PORT = 2222                            # first local port tried for ssh
+VM_BEST_DISK = 20                         # GB, when goinfre has the room
+VM_MIN_DISK = 5                           # GB
+
+# need: free GB to download the image and make the first disk
+IMAGES = {
+    "ubuntu": {
+        "label": "Ubuntu 24.04", "ostype": "Ubuntu_64", "need": 4, "sum": "sha256sum",
+        "sums": "SHA256SUMS", "file": "noble-server-cloudimg-amd64.img",
+        "base": "https://cloud-images.ubuntu.com/noble/current/"},
+    "ubuntu20": {
+        "label": "Ubuntu 20.04", "ostype": "Ubuntu_64", "need": 4, "sum": "sha256sum",
+        "sums": "SHA256SUMS", "file": "focal-server-cloudimg-amd64.img",
+        "base": "https://cloud-images.ubuntu.com/focal/current/"},
+    "debian": {
+        "label": "Debian 13", "ostype": "Debian_64", "need": 3, "sum": "sha512sum",
+        "sums": "SHA512SUMS", "file": "debian-13-generic-amd64.qcow2",
+        "base": "https://cloud.debian.org/images/cloud/trixie/latest/"},
+}
+
+
+def vm_home() -> Path:
+    return Path(os.environ.get("GOINFRE") or f"/goinfre/{getpass.getuser()}") / "vms"
+
+
+def vm_shared() -> Path:
+    """One folder on this machine that every VM sees as ~/vm-shared."""
+    workspace = os.environ.get("WORKSPACE") or str(vm_home().parent / "workspace")
+    return Path(workspace) / "vm-shared"
+
+
+def _tool(*command: str) -> str:
+    """Run a command, return its output, raise Problem when it fails."""
+    done = subprocess.run(command, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Problem(f"{' '.join(command[:2])}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def _vms() -> dict:
+    """name -> saved settings, for every VM that is still on this machine."""
+    found = {}
+    for saved in sorted(vm_home().glob(VM_PREFIX + "*/vm.json")):
+        found[saved.parent.name[len(VM_PREFIX):]] = json.loads(saved.read_text())
+    return found
+
+
+def _running(name: str) -> bool:
+    return f'"{VM_PREFIX}{name}"' in _tool("VBoxManage", "list", "runningvms")
+
+
+def _forget_wiped() -> None:
+    """Unregister our VMs whose files a logout removed. Others are left alone."""
+    for line in _tool("VBoxManage", "list", "vms").splitlines():
+        if not line.startswith('"<inaccessible>"'):
+            continue
+        uuid = line.split("{")[-1].rstrip("}")
+        info = subprocess.run(["VBoxManage", "showvminfo", uuid],
+                              capture_output=True, text=True)
+        if str(vm_home()) + "/" in info.stdout + info.stderr:
+            subprocess.run(["VBoxManage", "unregistervm", uuid], capture_output=True)
+
+
+def _write_ssh_config() -> None:
+    """One Host per VM, in goinfre; ~/.ssh/config includes that file."""
+    hosts = vm_home() / "ssh_config"
+    text = "# written by `1337 vm`\n"
+    for name, vm in _vms().items():
+        text += (f"Host {name}\n"
+                 f"    HostName 127.0.0.1\n"
+                 f"    Port {vm['port']}\n"
+                 f"    User {vm['user']}\n"
+                 f"    IdentityFile {vm_home() / 'id_ed25519'}\n"
+                 "    IdentitiesOnly yes\n"
+                 "    StrictHostKeyChecking no\n"
+                 "    UserKnownHostsFile /dev/null\n"
+                 "    LogLevel ERROR\n")
+    hosts.write_text(text)
+
+    main_config = Path.home() / ".ssh" / "config"
+    main_config.parent.mkdir(mode=0o700, exist_ok=True)
+    old = main_config.read_text() if main_config.exists() else ""
+    include = f"Include {hosts}"
+    if include not in old.splitlines():
+        # first line: an Include after a Host line only applies to that Host
+        main_config.write_text(include + "\n\n" + old)
+        main_config.chmod(0o600)
+
+
+def _free_port() -> int:
+    taken = {vm["port"] for vm in _vms().values()}
+    for port in range(VM_PORT, VM_PORT + 100):
+        if port in taken:
+            continue
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise Problem(f"no free port from {VM_PORT} to {VM_PORT + 99}")
+
+
+def _free_gb() -> float:
+    return shutil.disk_usage(vm_home()).free / 1024 ** 3
+
+
+def _fetch_image(image: dict) -> Path:
+    folder = vm_home() / "images"
+    folder.mkdir(exist_ok=True)
+    target = folder / image["file"]
+    if target.exists():
+        return target
+    part = folder / (image["file"] + ".part")
+    if subprocess.run(["curl", "-fL", "--progress-bar", "-o", str(part),
+                       image["base"] + image["file"]]).returncode != 0:
+        part.unlink(missing_ok=True)
+        raise Problem("download failed")
+    sums = _tool("curl", "-fsSL", image["base"] + image["sums"])
+    wanted = [line.split()[0] for line in sums.splitlines()
+              if line.split() and line.split()[-1].lstrip("*") == image["file"]]
+    if not wanted or _tool(image["sum"], str(part)).split()[0] != wanted[0]:
+        part.unlink(missing_ok=True)
+        raise Problem("download does not match its checksum")
+    part.rename(target)
+    return target
+
+
+def _ask_number(title: str, default: int, low: int, high: int) -> int:
+    while True:
+        answer = ask(f"{title} ({low}-{high})", str(default))
+        if answer.isdigit() and low <= int(answer) <= high:
+            return int(answer)
+        if not ASK:
+            raise Problem(f"{title}: {answer!r} is not from {low} to {high}")
+
+
+def _wait_for_ssh(name: str) -> bool:
+    command = ["ssh", "-F", str(vm_home() / "ssh_config"), "-o", "BatchMode=yes",
+               "-o", "ConnectTimeout=5", name, "true"]
+    end = time.time() + 300
+    while time.time() < end:
+        if subprocess.run(command, capture_output=True).returncode == 0:
+            return True
+        time.sleep(5)
+    return False
+
+
+def _how_to_connect(name: str, user: str) -> None:
+    gap()
+    print(_line([("│  ", GRAY), ("shared".ljust(10), GRAY),
+                 (f"{vm_shared()}  =  ~/vm-shared in the VM", WHITE)], cut=False))
+    for label, command in (("terminal", f"ssh {name}"),
+                           ("vscode", f"code --remote ssh-remote+{name} /home/{user}")):
+        print(_line([("│  ", GRAY), (label.ljust(10), GRAY), (command, WHITE)], cut=False))
+
+
+def _vscode_ssh() -> None:
+    extension = "ms-vscode-remote.remote-ssh"
+    if not shutil.which("code"):
+        return
+    listed = subprocess.run(["code", "--list-extensions"], capture_output=True, text=True)
+    if extension not in listed.stdout.split() and confirm("Install VS Code Remote - SSH?"):
+        subprocess.run(["code", "--install-extension", extension])
+
+
+def _vm_create(name: str) -> int:
+    free = _free_gb()
+    print(_line([("│  ", GRAY), (f"{vm_home()}: {free:.1f} GB free", WHITE)], cut=False))
+
+    distro = ask("System: " + ", ".join(IMAGES), "ubuntu")
+    if distro not in IMAGES:
+        raise Problem(f"{distro!r} is not one of: {', '.join(IMAGES)}")
+    image = IMAGES[distro]
+    if free < image["need"]:
+        sizes = subprocess.run(f'du -sh "{vm_home().parent}"/* 2>/dev/null | sort -rh | head -5',
+                               shell=True, capture_output=True, text=True).stdout
+        for line in sizes.splitlines():
+            print(_line([("│  ", GRAY), (line, GRAY)], cut=False))
+        raise Problem(f"{image['label']} needs {image['need']} GB free, "
+                      f"goinfre has {free:.1f}. Free some space first")
+
+    name = name or ask("Name, also used by ssh", distro)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name):
+        raise Problem(f"{name!r}: use a-z, 0-9 and -")
+    folder = vm_home() / (VM_PREFIX + name)
+    if folder.exists():
+        raise Problem(f"{folder} already exists: 1337 vm delete {name}")
+
+    best = max(VM_MIN_DISK, min(VM_BEST_DISK, int(free) - 2))
+    print(_line([("│  ", GRAY), (f"recommended disk: {best} GB (the file grows only "
+                                 "as the VM fills it)", GRAY)], cut=False))
+    disk = _ask_number("Disk size in GB", best, VM_MIN_DISK, 200)
+    if disk > free and not confirm("Bigger than the free space. Continue?", False):
+        return 1
+    memory = _ask_number("Memory in MB", 2048, 512, 8192)
+    cpus = _ask_number("CPUs", 2, 1, os.cpu_count() or 2)
+
+    heading(f"vm {name}")
+    key = vm_home() / "id_ed25519"
+    if not key.exists():
+        _tool("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+    source = _fetch_image(image)
+    user, port, vbox = getpass.getuser(), _free_port(), VM_PREFIX + name
+    _tool("VBoxManage", "createvm", "--name", vbox, "--ostype", image["ostype"],
+          "--basefolder", str(vm_home()), "--register")
+    try:
+        vdi, seed = folder / "disk.vdi", folder / "seed.iso"
+        _tool("qemu-img", "convert", "-O", "vdi", str(source), str(vdi))
+        _tool("VBoxManage", "modifymedium", "disk", str(vdi), "--resize", str(disk * 1024))
+        public = key.with_suffix(".pub").read_text().strip()
+        (folder / "user-data").write_text(
+            "#cloud-config\n"
+            "users:\n"
+            f"  - name: {user}\n"
+            "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
+            "    shell: /bin/bash\n"
+            "    ssh_authorized_keys:\n"
+            f"      - {public}\n"
+            "mounts:\n"                    # the first user made is uid 1000
+            f'  - [vm-shared, /home/{user}/vm-shared, vboxsf, '
+            '"uid=1000,gid=1000,nofail", "0", "0"]\n')
+        (folder / "meta-data").write_text(f"instance-id: {vbox}\nlocal-hostname: {name}\n")
+        _tool("xorriso", "-as", "mkisofs", "-quiet", "-output", str(seed), "-volid",
+              "cidata", "-joliet", "-rock", str(folder / "user-data"),
+              str(folder / "meta-data"))
+        _tool("VBoxManage", "modifyvm", vbox, "--memory", str(memory),
+              "--cpus", str(cpus), "--ioapic", "on", "--graphicscontroller", "vmsvga",
+              "--nic1", "nat", "--natpf1", f"ssh,tcp,127.0.0.1,{port},,22",
+              "--uart1", "0x3F8", "4", "--uartmode1", "file", str(folder / "console.log"))
+        _tool("VBoxManage", "storagectl", vbox, "--name", "sata", "--add", "sata",
+              "--portcount", "2")
+        for number, kind, medium in (("0", "hdd", vdi), ("1", "dvddrive", seed)):
+            _tool("VBoxManage", "storageattach", vbox, "--storagectl", "sata",
+                  "--port", number, "--device", "0", "--type", kind,
+                  "--medium", str(medium))
+        vm_shared().mkdir(parents=True, exist_ok=True)
+        _tool("VBoxManage", "sharedfolder", "add", vbox, "--name", "vm-shared",
+              "--hostpath", str(vm_shared()))
+        _tool("VBoxManage", "startvm", vbox, "--type", "headless")
+    except BaseException:
+        subprocess.run(["VBoxManage", "controlvm", vbox, "poweroff"], capture_output=True)
+        time.sleep(2)
+        subprocess.run(["VBoxManage", "unregistervm", vbox, "--delete"], capture_output=True)
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    (folder / "vm.json").write_text(json.dumps(
+        {"system": image["label"], "port": port, "user": user, "disk": disk}))
+    _write_ssh_config()
+
+    print(_line([("│  ", GRAY), ("first boot, waiting for ssh…", GRAY)]))
+    if not _wait_for_ssh(name):
+        outro(f"no ssh yet; see {folder / 'console.log'}", RED)
+        return 1
+    if subprocess.run(["ssh", "-F", str(vm_home() / "ssh_config"), name,
+                       "cloud-init status --wait >/dev/null; mountpoint -q ~/vm-shared"],
+                      capture_output=True).returncode != 0:
+        print(_line([("│  ", GRAY), ("~/vm-shared is not mounted in this VM", YELLOW)]))
+    _vscode_ssh()
+    _how_to_connect(name, user)
+    outro("ready. 1337 logout wipes goinfre, this VM included")
+    return 0
+
+
+def cmd_vm(args: list) -> int:
+    """`1337 vm [create [name] | list | start name | stop name | delete name]`."""
+    action = args[0] if args else "create"
+    name = args[1] if len(args) > 1 else ""
+    if (action not in ("create", "list", "start", "stop", "delete") or len(args) > 2
+            or (action in ("start", "stop", "delete") and not name)):
+        fail("usage: 1337 vm [create [name] | list | start|stop|delete <name>]", [],
+             "run 1337 to see the commands")
+    if CONFIG_FILE.exists():
+        ready()
+    if not shutil.which("VBoxManage"):
+        fail("VBoxManage is not installed", [], "use a workstation with VirtualBox")
+
+    intro("vm " + action)
+    try:
+        vm_home().mkdir(parents=True, exist_ok=True)
+        _forget_wiped()
+        if action == "create":
+            return _vm_create(name)
+        found = _vms()
+        if action == "list":
+            for each, vm in found.items():
+                state = "running" if _running(each) else "stopped"
+                print(_line([("│  ", GRAY), (each.ljust(16), WHITE),
+                             (f"{vm['system']}, {vm['disk']} GB, port {vm['port']}, {state}",
+                              GRAY)], cut=False))
+            outro(f"{len(found)} VM, {_free_gb():.1f} GB free")
+            return 0
+        if name not in found:
+            raise Problem(f"no VM named {name!r}: 1337 vm list")
+        vbox = VM_PREFIX + name
+        if action == "start":
+            if not _running(name):
+                _tool("VBoxManage", "startvm", vbox, "--type", "headless")
+            _write_ssh_config()
+            _how_to_connect(name, found[name]["user"])
+        else:
+            if action == "delete" and not confirm(f"Delete {name} and its disk?", False):
+                return 1
+            if _running(name):
+                _tool("VBoxManage", "controlvm", vbox,
+                      "acpipowerbutton" if action == "stop" else "poweroff")
+                end = time.time() + 60
+                while _running(name) and time.time() < end:
+                    time.sleep(2)
+                if _running(name):
+                    _tool("VBoxManage", "controlvm", vbox, "poweroff")
+                time.sleep(2)
+            if action == "delete":
+                _tool("VBoxManage", "unregistervm", vbox, "--delete")
+                shutil.rmtree(vm_home() / vbox, ignore_errors=True)
+                _write_ssh_config()
+        outro("done")
+        return 0
+    except Problem as problem:
+        outro(str(problem), RED)
+        return 1
+
+
+# --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
 
@@ -2354,6 +2682,8 @@ USAGE = [
     ("1337-repo add <name>", "add a repo (or owner/name, or a URL) and clone it"),
     ("1337-repo remove <name>", "take a repo out of ~/1337.yml"),
     ("1337 install [tool...]", "install tools now, and what they need"),
+    ("1337 vm [name]", "make an Ubuntu or Debian VM in goinfre"),
+    ("1337 vm list", "also: start, stop, delete <name>"),
     ("1337 env", "print the exports that your shell evaluates"),
 ]
 
@@ -2407,6 +2737,7 @@ COMMANDS = {
     "repo": cmd_repo,
     "install": cmd_install,
     "env": cmd_env,
+    "vm": cmd_vm,
     "help": cmd_help,
 }
 
