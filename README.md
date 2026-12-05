@@ -360,6 +360,24 @@ nothing changed. Your comments in the file are kept.
 
 ---
 
+## 1337 vm
+
+A virtual machine in `/goinfre/$USER/vms`, from an official cloud image. No installer to click through.
+
+| Command | Does |
+|---|---|
+| `1337 vm` | shows the free space, asks system (`ubuntu`, `ubuntu20`, `debian`), disk, memory, CPUs |
+| `1337 vm list` | your VMs and the free space |
+| `1337 vm start <name>`, `stop <name>`, `delete <name>` | as named |
+| `ssh <name>` | shell in the VM |
+| `code --remote ssh-remote+<name> /home/$USER` | VS Code in the VM |
+
+`$WORKSPACE/vm-shared` on this machine is `~/vm-shared` in every VM.
+The image, disk and seed ISO stay in goinfre. `~/.ssh/config` gets one `Include` line.
+`1337-logout` wipes the VM and `vm-shared`: push your work first.
+
+---
+
 ## What goes where
 
 ```text

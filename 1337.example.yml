@@ -172,6 +172,12 @@ tools:
             - echo '#!/bin/sh' > "$DEST/mouse"
             - echo 'while true; do xdotool mousemove_relative -- 1 0; sleep 300; done' >> "$DEST/mouse"
             - chmod +x "$DEST/mouse"
+    dsh: # DeepSeek shell and web UI; start it with: dsh web --no-open
+        dest: $TOOLS/node/lib/node_modules/@deepseek-ai/dsh
+        needs:
+            - node
+        setup:
+            - npm install -g @deepseek-ai/dsh
 
 synced:                                   # $HOME folders kept in a private repo, pushed at logout
     google-cache:                         # Chrome profile: stay signed in everywhere
