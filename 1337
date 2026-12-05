@@ -2367,14 +2367,18 @@ def _running(name: str) -> bool:
 
 
 def _forget_wiped() -> None:
-    """Unregister our VMs whose files a logout removed. Others are left alone."""
+    """Unregister our VMs whose files a logout removed. Others are left alone.
+
+    VirtualBox shows such a VM by name until its service restarts, and as
+    <inaccessible> after. Both print the path of the missing file.
+    """
     for line in _tool("VBoxManage", "list", "vms").splitlines():
-        if not line.startswith('"<inaccessible>"'):
-            continue
         uuid = line.split("{")[-1].rstrip("}")
         info = subprocess.run(["VBoxManage", "showvminfo", uuid],
                               capture_output=True, text=True)
-        if str(vm_home()) + "/" in info.stdout + info.stderr:
+        found = re.search(r"^Config file:\s+(.+)$", info.stdout + info.stderr, re.M)
+        if (found and found[1].startswith(f"{vm_home()}/")
+                and not Path(found[1]).exists()):
             subprocess.run(["VBoxManage", "unregistervm", uuid], capture_output=True)
 
 

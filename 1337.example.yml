@@ -329,6 +329,11 @@ logout:
             - docker ps -q | xargs -r docker stop -t 10
             - docker system prune -a -f --volumes
         ignore_errors: true
+    vm: # power off the VMs of `1337 vm`: wipe removes their files
+        run:
+            - command -v VBoxManage > /dev/null || exit 0
+            - for vm in $(VBoxManage list runningvms | sed -n 's/^"\(1337-[^"]*\)".*/\1/p'); do VBoxManage controlvm "$vm" poweroff; done
+        ignore_errors: true
     wipe:
         run:
             - find "$GOINFRE" -mindepth 1 -maxdepth 1 ! -name docker -exec rm -rf {} +

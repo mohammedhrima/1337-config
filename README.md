@@ -374,7 +374,8 @@ A virtual machine in `/goinfre/$USER/vms`, from an official cloud image. No inst
 
 `$WORKSPACE/vm-shared` on this machine is `~/vm-shared` in every VM.
 The image, disk and seed ISO stay in goinfre. `~/.ssh/config` gets one `Include` line.
-`1337-logout` wipes the VM and `vm-shared`: push your work first.
+`1337-logout` powers the VMs off, then wipes them and `vm-shared`: push your work first.
+The power off is the `vm` logout step: with an older `~/1337.yml`, copy it from `1337.example.yml`.
 
 ---
 
