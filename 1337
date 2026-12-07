@@ -1238,18 +1238,30 @@ def start_empty_repo(name: str, item: dict, repo: Path) -> bool:
         link.rmdir()                      # empty now; the symlink takes its place
         note("✔", GREEN, name, f"the new repo took in everything from {short(link)}")
 
-    if write_gitignore(item, repo):
+    if write_gitignore(name, item, repo):
         note("✔", GREEN, name, "the new repo starts with its .gitignore")
     return True
 
 
-def write_gitignore(item: dict, repo: Path) -> bool:
-    """Write the item's `gitignore` lines as the repo's .gitignore, unless it
-    already has one. True when it was written."""
+def write_gitignore(name: str, item: dict, repo: Path) -> bool:
+    """Write new ignore rules, and migrate old Chrome profiles before push."""
     ignore = repo / ".gitignore"
-    if "gitignore" not in item or ignore.is_symlink() or ignore.exists():
+    if "gitignore" not in item or ignore.is_symlink():
         return False
-    ignore.write_text("\n".join(item["gitignore"]) + "\n", encoding="utf-8")
+    if not ignore.exists():
+        ignore.write_text("\n".join(item["gitignore"]) + "\n", encoding="utf-8")
+        return True
+    if name != "google-cache":
+        return False
+    existing = ignore.read_text(encoding="utf-8").splitlines()
+    required = ("!/*/Extensions/", "!/*/Extensions/**")
+    missing = [line for line in required if line not in existing]
+    if not missing:
+        return False
+    with ignore.open("a", encoding="utf-8") as stream:
+        if existing and existing[-1]:
+            stream.write("\n")
+        stream.write("\n".join(missing) + "\n")
     return True
 
 
@@ -1387,8 +1399,8 @@ def push_squashed(name: str, item: dict, message: str) -> bool:
 
     # A repo that lost its .gitignore would commit everything, like Chrome's
     # SingletonLock, which then stops Chrome on the next machine.
-    if write_gitignore(item, repo):
-        note("✔", GREEN, name, "its missing .gitignore is back")
+    if write_gitignore(name, item, repo):
+        note("✔", GREEN, name, "its .gitignore is up to date")
 
     # A new repo has no history to replace: its first commit is already alone.
     # Emptying the index first leaves out files that were committed before

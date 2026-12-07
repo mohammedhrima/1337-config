@@ -205,6 +205,8 @@ synced:                                   # $HOME folders kept in a private repo
             - '!/*/Login Data'
             - '!/*/Cookies'
             - '!/*/Custom Dictionary.txt'
+            - '!/*/Extensions/'
+            - '!/*/Extensions/**'
     vscode-config:                        # VS Code settings, keybindings, extensions.txt
         source: git@github.com:$GITHUB_USER/vscode-config.git
         dest: $SYNCED/vscode-config
