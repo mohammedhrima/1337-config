@@ -2517,8 +2517,7 @@ def _desktop_lines(packages: list) -> str:
     return ("package_update: true\n"
             f"packages: [{', '.join(packages)}]\n"
             "runcmd:\n"
-            "  - systemctl set-default graphical.target\n"
-            "  - systemctl start --no-block display-manager\n")
+            "  - systemctl set-default graphical.target\n")
 
 
 def _ask_password(desktop: str) -> str:
@@ -2537,6 +2536,23 @@ def _start_vm(name: str, desktop: str) -> None:
     """A VM with a desktop opens its window; one without runs in the background."""
     window = "headless" if desktop == "none" else "gui"
     _tool("VBoxManage", "startvm", VM_PREFIX + name, "--type", window)
+
+
+def _power_off(name: str, how: str) -> None:
+    """`how` is acpipowerbutton (a clean shutdown) or poweroff (pull the plug).
+
+    A VM still running after a minute is powered off.
+    """
+    if not _running(name):
+        return
+    vbox = VM_PREFIX + name
+    _tool("VBoxManage", "controlvm", vbox, how)
+    end = time.time() + 60
+    while _running(name) and time.time() < end:
+        time.sleep(2)
+    if _running(name):
+        _tool("VBoxManage", "controlvm", vbox, "poweroff")
+    time.sleep(2)
 
 
 def _vm_create(name: str) -> int:
@@ -2622,7 +2638,7 @@ def _vm_create(name: str) -> int:
         vm_shared().mkdir(parents=True, exist_ok=True)
         _tool("VBoxManage", "sharedfolder", "add", vbox, "--name", "vm-shared",
               "--hostpath", str(vm_shared()))
-        _start_vm(name, desktop)
+        _start_vm(name, "none")
     except BaseException:
         subprocess.run(["VBoxManage", "controlvm", vbox, "poweroff"], capture_output=True)
         time.sleep(2)
@@ -2639,16 +2655,30 @@ def _vm_create(name: str) -> int:
         outro(f"no ssh yet; see {folder / 'console.log'}", RED)
         return 1
     if packages:
-        print(_line([("│  ", GRAY), (f"installing {desktop}, this takes a while…", GRAY)]))
-    checks = [("cloud-init status --wait >/dev/null; mountpoint -q ~/vm-shared",
-               "~/vm-shared is not mounted in this VM")]
+        print(_line([("│  ", GRAY), (f"installing {desktop}, the window opens after…", GRAY)]))
+    inside = ["ssh", "-F", str(vm_home() / "ssh_config"), name]
+    mounted = subprocess.run(
+        inside + ["cloud-init status --wait >/dev/null; mountpoint -q ~/vm-shared"],
+        capture_output=True).returncode == 0
+    if not _running(name):
+        outro(f"the VM stopped during its setup: 1337 vm delete {name}, "
+              "then create it again", RED)
+        return 1
+    if not mounted:
+        print(_line([("│  ", GRAY), ("~/vm-shared is not mounted in this VM", YELLOW)]))
     if packages:
-        checks.append(("test -e /etc/systemd/system/display-manager.service",
-                       f"{desktop} did not install: see /var/log/cloud-init-output.log"))
-    for command, warning in checks:
-        if subprocess.run(["ssh", "-F", str(vm_home() / "ssh_config"), name, command],
-                          capture_output=True).returncode != 0:
-            print(_line([("│  ", GRAY), (warning, YELLOW)]))
+        # every package, none left half configured, and a login screen
+        installed = subprocess.run(
+            inside + [f"dpkg -s {' '.join(packages)} >/dev/null"
+                      ' && test -z "$(dpkg --audit)"'
+                      " && test -e /etc/systemd/system/display-manager.service"],
+            capture_output=True).returncode == 0
+        if not installed:
+            outro(f"{desktop} did not install: ssh {name}, "
+                  "then read /var/log/cloud-init-output.log", RED)
+            return 1
+        _power_off(name, "acpipowerbutton")
+        _start_vm(name, desktop)
     _vscode_ssh()
     _how_to_connect(name, user)
     outro("ready. 1337 logout wipes goinfre, this VM included")
@@ -2695,15 +2725,7 @@ def cmd_vm(args: list) -> int:
         else:
             if action == "delete" and not confirm(f"Delete {name} and its disk?", False):
                 return 1
-            if _running(name):
-                _tool("VBoxManage", "controlvm", vbox,
-                      "acpipowerbutton" if action == "stop" else "poweroff")
-                end = time.time() + 60
-                while _running(name) and time.time() < end:
-                    time.sleep(2)
-                if _running(name):
-                    _tool("VBoxManage", "controlvm", vbox, "poweroff")
-                time.sleep(2)
+            _power_off(name, "acpipowerbutton" if action == "stop" else "poweroff")
             if action == "delete":
                 # one removed in VirtualBox itself only has its files left
                 if f'"{vbox}"' in _tool("VBoxManage", "list", "vms"):

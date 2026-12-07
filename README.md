@@ -374,7 +374,8 @@ A virtual machine in `/goinfre/$USER/vms`, from an official cloud image. No inst
 
 The password is for the VM's screen in VirtualBox. `ssh` always uses a key.
 With `xfce` or `gnome` the password is required, and the VM opens in a VirtualBox window.
-The desktop is installed on the first boot. `ssh` works with or without it.
+The desktop is installed on the first boot, in the background; the window opens when it is done.
+Closing that window can power the VM off. `ssh` works with or without a desktop.
 `$WORKSPACE/vm-shared` on this machine is `~/vm-shared` in every VM.
 The image, disk and seed ISO stay in goinfre. `~/.ssh/config` gets one `Include` line.
 `1337-logout` powers the VMs off, then wipes them and `vm-shared`: push your work first.
