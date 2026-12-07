@@ -366,12 +366,15 @@ A virtual machine in `/goinfre/$USER/vms`, from an official cloud image. No inst
 
 | Command | Does |
 |---|---|
-| `1337 vm` | shows the free space, asks system (`ubuntu`, `ubuntu20`, `debian`), disk, memory, CPUs |
+| `1337 vm` | shows the free space, asks system (`ubuntu`, `ubuntu20`, `debian`), graphic interface (`none`, `xfce`, `gnome`), disk, memory, CPUs, password |
 | `1337 vm list` | your VMs and the free space |
 | `1337 vm start <name>`, `stop <name>`, `delete <name>` | as named |
 | `ssh <name>` | shell in the VM |
 | `code --remote ssh-remote+<name> /home/$USER` | VS Code in the VM |
 
+The password is for the VM's screen in VirtualBox. `ssh` always uses a key.
+With `xfce` or `gnome` the password is required, and the VM opens in a VirtualBox window.
+The desktop is installed on the first boot. `ssh` works with or without it.
 `$WORKSPACE/vm-shared` on this machine is `~/vm-shared` in every VM.
 The image, disk and seed ISO stay in goinfre. `~/.ssh/config` gets one `Include` line.
 `1337-logout` powers the VMs off, then wipes them and `vm-shared`: push your work first.

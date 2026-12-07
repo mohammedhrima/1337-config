@@ -2319,19 +2319,30 @@ VM_PORT = 2222                            # first local port tried for ssh
 VM_BEST_DISK = 20                         # GB, when goinfre has the room
 VM_MIN_DISK = 5                           # GB
 
+# need: extra free GB; disk: smallest disk in GB; memory: suggested MB
+DESKTOPS = {
+    "none": {"need": 0, "disk": VM_MIN_DISK, "memory": 2048},
+    "xfce": {"need": 3, "disk": 8, "memory": 2048},
+    "gnome": {"need": 5, "disk": 10, "memory": 4096},
+}
+XFCE = ["xorg", "xfce4", "xfce4-terminal", "lightdm"]
+
 # need: free GB to download the image and make the first disk
 IMAGES = {
     "ubuntu": {
         "label": "Ubuntu 24.04", "ostype": "Ubuntu_64", "need": 4, "sum": "sha256sum",
         "sums": "SHA256SUMS", "file": "noble-server-cloudimg-amd64.img",
+        "xfce": XFCE, "gnome": ["ubuntu-desktop-minimal"],
         "base": "https://cloud-images.ubuntu.com/noble/current/"},
     "ubuntu20": {
         "label": "Ubuntu 20.04", "ostype": "Ubuntu_64", "need": 4, "sum": "sha256sum",
         "sums": "SHA256SUMS", "file": "focal-server-cloudimg-amd64.img",
+        "xfce": XFCE, "gnome": ["ubuntu-desktop-minimal"],
         "base": "https://cloud-images.ubuntu.com/focal/current/"},
     "debian": {
         "label": "Debian 13", "ostype": "Debian_64", "need": 3, "sum": "sha512sum",
         "sums": "SHA512SUMS", "file": "debian-13-generic-amd64.qcow2",
+        "xfce": XFCE, "gnome": ["gnome-core"],
         "base": "https://cloud.debian.org/images/cloud/trixie/latest/"},
 }
 
@@ -2485,6 +2496,49 @@ def _vscode_ssh() -> None:
         subprocess.run(["code", "--install-extension", extension])
 
 
+def _password_lines(password: str) -> str:
+    """The cloud-config lines that let `password` open the VM's screen.
+
+    Without one the account stays locked, and only the ssh key gets in.
+    """
+    if not password:
+        return ""
+    done = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=password,
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Problem(f"openssl passwd: {done.stderr.strip()}")
+    return f'    lock_passwd: false\n    passwd: "{done.stdout.strip()}"\n'
+
+
+def _desktop_lines(packages: list) -> str:
+    """The cloud-config lines that install a desktop on the first boot."""
+    if not packages:
+        return ""
+    return ("package_update: true\n"
+            f"packages: [{', '.join(packages)}]\n"
+            "runcmd:\n"
+            "  - systemctl set-default graphical.target\n"
+            "  - systemctl start --no-block display-manager\n")
+
+
+def _ask_password(desktop: str) -> str:
+    """The VM user's password. A desktop needs one, a text VM may go without."""
+    if desktop == "none":
+        return ask("Password for the VM screen (empty: ssh only)", secret=True)
+    while True:
+        password = ask("Password to log in on the desktop", secret=True)
+        if password:
+            return password
+        if not ASK:
+            raise Problem("a desktop needs a password to log in")
+
+
+def _start_vm(name: str, desktop: str) -> None:
+    """A VM with a desktop opens its window; one without runs in the background."""
+    window = "headless" if desktop == "none" else "gui"
+    _tool("VBoxManage", "startvm", VM_PREFIX + name, "--type", window)
+
+
 def _vm_create(name: str) -> int:
     free = _free_gb()
     print(_line([("│  ", GRAY), (f"{vm_home()}: {free:.1f} GB free", WHITE)], cut=False))
@@ -2493,12 +2547,17 @@ def _vm_create(name: str) -> int:
     if distro not in IMAGES:
         raise Problem(f"{distro!r} is not one of: {', '.join(IMAGES)}")
     image = IMAGES[distro]
-    if free < image["need"]:
+    desktop = ask("Graphic interface: " + ", ".join(DESKTOPS), "none")
+    if desktop not in DESKTOPS:
+        raise Problem(f"{desktop!r} is not one of: {', '.join(DESKTOPS)}")
+    screen, packages = DESKTOPS[desktop], image.get(desktop, [])
+    need = image["need"] + screen["need"]
+    if free < need:
         sizes = subprocess.run(f'du -sh "{vm_home().parent}"/* 2>/dev/null | sort -rh | head -5',
                                shell=True, capture_output=True, text=True).stdout
         for line in sizes.splitlines():
             print(_line([("│  ", GRAY), (line, GRAY)], cut=False))
-        raise Problem(f"{image['label']} needs {image['need']} GB free, "
+        raise Problem(f"{image['label']} (desktop: {desktop}) needs {need} GB free, "
                       f"goinfre has {free:.1f}. Free some space first")
 
     name = name or ask("Name, also used by ssh", distro)
@@ -2508,14 +2567,15 @@ def _vm_create(name: str) -> int:
     if folder.exists():
         raise Problem(f"{folder} already exists: 1337 vm delete {name}")
 
-    best = max(VM_MIN_DISK, min(VM_BEST_DISK, int(free) - 2))
+    best = max(screen["disk"], min(VM_BEST_DISK, int(free) - 2))
     print(_line([("│  ", GRAY), (f"recommended disk: {best} GB (the file grows only "
                                  "as the VM fills it)", GRAY)], cut=False))
-    disk = _ask_number("Disk size in GB", best, VM_MIN_DISK, 200)
+    disk = _ask_number("Disk size in GB", best, screen["disk"], 200)
     if disk > free and not confirm("Bigger than the free space. Continue?", False):
         return 1
-    memory = _ask_number("Memory in MB", 2048, 512, 8192)
+    memory = _ask_number("Memory in MB", screen["memory"], 512, 8192)
     cpus = _ask_number("CPUs", 2, 1, os.cpu_count() or 2)
+    login = _password_lines(_ask_password(desktop))
 
     heading(f"vm {name}")
     key = vm_home() / "id_ed25519"
@@ -2536,11 +2596,13 @@ def _vm_create(name: str) -> int:
             f"  - name: {user}\n"
             "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
             "    shell: /bin/bash\n"
+            f"{login}"
             "    ssh_authorized_keys:\n"
             f"      - {public}\n"
             "mounts:\n"                    # the first user made is uid 1000
             f'  - [vm-shared, /home/{user}/vm-shared, vboxsf, '
-            '"uid=1000,gid=1000,nofail", "0", "0"]\n')
+            '"uid=1000,gid=1000,nofail", "0", "0"]\n'
+            f"{_desktop_lines(packages)}")
         (folder / "meta-data").write_text(f"instance-id: {vbox}\nlocal-hostname: {name}\n")
         _tool("xorriso", "-as", "mkisofs", "-quiet", "-output", str(seed), "-volid",
               "cidata", "-joliet", "-rock", str(folder / "user-data"),
@@ -2549,6 +2611,8 @@ def _vm_create(name: str) -> int:
               "--cpus", str(cpus), "--ioapic", "on", "--graphicscontroller", "vmsvga",
               "--nic1", "nat", "--natpf1", f"ssh,tcp,127.0.0.1,{port},,22",
               "--uart1", "0x3F8", "4", "--uartmode1", "file", str(folder / "console.log"))
+        if packages:
+            _tool("VBoxManage", "modifyvm", vbox, "--vram", "64")
         _tool("VBoxManage", "storagectl", vbox, "--name", "sata", "--add", "sata",
               "--portcount", "2")
         for number, kind, medium in (("0", "hdd", vdi), ("1", "dvddrive", seed)):
@@ -2558,7 +2622,7 @@ def _vm_create(name: str) -> int:
         vm_shared().mkdir(parents=True, exist_ok=True)
         _tool("VBoxManage", "sharedfolder", "add", vbox, "--name", "vm-shared",
               "--hostpath", str(vm_shared()))
-        _tool("VBoxManage", "startvm", vbox, "--type", "headless")
+        _start_vm(name, desktop)
     except BaseException:
         subprocess.run(["VBoxManage", "controlvm", vbox, "poweroff"], capture_output=True)
         time.sleep(2)
@@ -2566,17 +2630,25 @@ def _vm_create(name: str) -> int:
         shutil.rmtree(folder, ignore_errors=True)
         raise
     (folder / "vm.json").write_text(json.dumps(
-        {"system": image["label"], "port": port, "user": user, "disk": disk}))
+        {"system": image["label"], "port": port, "user": user, "disk": disk,
+         "desktop": desktop}))
     _write_ssh_config()
 
     print(_line([("│  ", GRAY), ("first boot, waiting for ssh…", GRAY)]))
     if not _wait_for_ssh(name):
         outro(f"no ssh yet; see {folder / 'console.log'}", RED)
         return 1
-    if subprocess.run(["ssh", "-F", str(vm_home() / "ssh_config"), name,
-                       "cloud-init status --wait >/dev/null; mountpoint -q ~/vm-shared"],
-                      capture_output=True).returncode != 0:
-        print(_line([("│  ", GRAY), ("~/vm-shared is not mounted in this VM", YELLOW)]))
+    if packages:
+        print(_line([("│  ", GRAY), (f"installing {desktop}, this takes a while…", GRAY)]))
+    checks = [("cloud-init status --wait >/dev/null; mountpoint -q ~/vm-shared",
+               "~/vm-shared is not mounted in this VM")]
+    if packages:
+        checks.append(("test -e /etc/systemd/system/display-manager.service",
+                       f"{desktop} did not install: see /var/log/cloud-init-output.log"))
+    for command, warning in checks:
+        if subprocess.run(["ssh", "-F", str(vm_home() / "ssh_config"), name, command],
+                          capture_output=True).returncode != 0:
+            print(_line([("│  ", GRAY), (warning, YELLOW)]))
     _vscode_ssh()
     _how_to_connect(name, user)
     outro("ready. 1337 logout wipes goinfre, this VM included")
@@ -2607,7 +2679,8 @@ def cmd_vm(args: list) -> int:
             for each, vm in found.items():
                 state = "running" if _running(each) else "stopped"
                 print(_line([("│  ", GRAY), (each.ljust(16), WHITE),
-                             (f"{vm['system']}, {vm['disk']} GB, port {vm['port']}, {state}",
+                             (f"{vm['system']}, desktop {vm.get('desktop', 'none')}, "
+                              f"{vm['disk']} GB, port {vm['port']}, {state}",
                               GRAY)], cut=False))
             outro(f"{len(found)} VM, {_free_gb():.1f} GB free")
             return 0
@@ -2616,7 +2689,7 @@ def cmd_vm(args: list) -> int:
         vbox = VM_PREFIX + name
         if action == "start":
             if not _running(name):
-                _tool("VBoxManage", "startvm", vbox, "--type", "headless")
+                _start_vm(name, found[name].get("desktop", "none"))
             _write_ssh_config()
             _how_to_connect(name, found[name]["user"])
         else:
@@ -2632,7 +2705,9 @@ def cmd_vm(args: list) -> int:
                     _tool("VBoxManage", "controlvm", vbox, "poweroff")
                 time.sleep(2)
             if action == "delete":
-                _tool("VBoxManage", "unregistervm", vbox, "--delete")
+                # one removed in VirtualBox itself only has its files left
+                if f'"{vbox}"' in _tool("VBoxManage", "list", "vms"):
+                    _tool("VBoxManage", "unregistervm", vbox, "--delete")
                 shutil.rmtree(vm_home() / vbox, ignore_errors=True)
                 _write_ssh_config()
         outro("done")
