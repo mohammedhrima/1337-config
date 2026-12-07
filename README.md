@@ -434,7 +434,7 @@ A synced folder lives in a private repo. `$HOME` only holds a symlink to it.
 
 | Synced item | Holds | Repo | Its `.gitignore` keeps out |
 |---|---|---|---|
-| `google-cache` | Chrome bookmarks, history, passwords, cookies | one commit, force-pushed (`squash: true`) | everything but 15 small files (not 1.8 GB of cache) |
+| `google-cache` | Chrome bookmarks, history, passwords, cookies, installed extension packages | one commit, force-pushed (`squash: true`) | everything else, including extension state and caches |
 | `vscode-config` | VS Code `settings.json`, keybindings, snippets, `extensions.txt` | normal history | `workspaceStorage/`, `globalStorage/`, `History/`, `sync/` |
 
 Every state the repo can be in, at login:
@@ -578,9 +578,16 @@ Signed in, the next `1337-login` creates the repo on GitHub, private. Add
 !/*/Login Data
 !/*/Cookies
 !/*/Custom Dictionary.txt
+!/*/Extensions/
+!/*/Extensions/**
 ```
 
 </details>
+
+When `1337-logout` pushes an existing Chrome profile repo, it adds these
+extension-package rules to that repo's `.gitignore` before staging files. The
+package files let Chrome reuse installed extensions after a goinfre wipe;
+extension state and caches remain excluded.
 
 Every item and step, with comments: [1337.example.yml](1337.example.yml).
 
