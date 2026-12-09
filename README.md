@@ -412,6 +412,7 @@ Files 1337 writes outside goinfre:
 | `~/1337.yml.bak` | the previous one, after `1337-setup` |
 | `~/.zshrc` | the 1337 lines, between `# >>> 1337-config >>>` and `# <<< 1337-config <<<` |
 | `~/.config/1337/github-token` | the GitHub sign-in |
+| `~/.local/share/1337-config/google-cache.git` | private local Git object cache for the Chrome profile |
 | `~/.ssh/id_ed25519` | only when you had no SSH key |
 
 ---
@@ -429,13 +430,18 @@ A synced folder lives in a private repo. `$HOME` only holds a symlink to it.
 
   1337-logout            committed and pushed to GitHub, on main
 
-  any workstation        1337-login clones it, links it: you are signed in again
+  any workstation        1337-login reuses the home cache, then links it
 ```
 
 | Synced item | Holds | Repo | Its `.gitignore` keeps out |
 |---|---|---|---|
 | `google-cache` | Chrome bookmarks, history, passwords, cookies, installed extension packages | one commit, force-pushed (`squash: true`) | everything else, including extension state and caches |
 | `vscode-config` | VS Code `settings.json`, keybindings, snippets, `extensions.txt` | normal history | `workspaceStorage/`, `globalStorage/`, `History/`, `sync/` |
+
+Chrome's Git objects are also cached in `~/.local/share/1337-config/google-cache.git`.
+The first clone of a populated profile fills this private cache in `$HOME`;
+later logins refresh it with only changes from GitHub, then use it for the
+goinfre clone. The cache survives goinfre wipes and is not pushed to GitHub.
 
 Every state the repo can be in, at login:
 
@@ -715,5 +721,6 @@ A mistake in `~/1337.yml` stops everything before it starts, with where it is:
 | `does not exist, or you cannot read it` | someone else's repo: check the name, ask for access |
 | `push failed: ERROR: Permission to … denied` | a repo you cannot push to: move your changes elsewhere or drop them |
 | `Chrome did not quit` | close Chrome: its profile is being pushed |
+| `incomplete clone is recent or has profile files` | wait for any login in progress; after 10 minutes, `1337-login` removes stale Git-only clone data automatically, but leaves any profile files untouched |
 | Chrome does not open after login | the profile came with another machine's lock: add the `chrome-lock` step from `1337.example.yml` to `~/1337.yml`; the next logout pushes it without the lock |
 | `branch x not updated` | you have commits origin does not: merge by hand |
