@@ -1072,6 +1072,73 @@ def last_error(completed: subprocess.CompletedProcess) -> str:
     return lines[-1] if lines else f"exit code {completed.returncode}"
 
 
+def chrome_profile_cache(name: str, item: dict) -> Path | None:
+    """Refresh Chrome's persistent object cache, if one already exists."""
+    cache = Path.home() / ".local" / "share" / "1337-config" / f"{name}.git"
+    source = source_of(name, item)
+    if not cache.exists():
+        return None
+    bare = git(["rev-parse", "--is-bare-repository"], cache)
+    if bare.returncode != 0 or bare.stdout.strip() != "true":
+        remove(cache)
+        return None
+    remote = git(["remote", "get-url", "origin"], cache).stdout.strip()
+    if remote != source:
+        git(["remote", "set-url", "origin", source], cache)
+    refreshed = git(["fetch", "--prune", "--progress", "origin"], cache,
+                    show=True)
+    if refreshed.returncode != 0:
+        note("▲", YELLOW, name, "persistent cache could not refresh; cloning directly")
+        return None
+    return cache
+
+
+def remember_chrome_profile(name: str, item: dict, repo: Path) -> None:
+    """Keep fetched Chrome objects in $HOME for future goinfre wipes."""
+    root = Path.home() / ".local" / "share" / "1337-config"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(root, 0o700)
+    cache = root / f"{name}.git"
+    if cache.exists():
+        return
+    copied = git(["clone", "--mirror", str(repo), str(cache)])
+    if copied.returncode != 0:
+        remove(cache)
+        note("▲", YELLOW, name, "could not save a persistent clone cache")
+        return
+    git(["remote", "set-url", "origin", source_of(name, item)], cache)
+    os.chmod(cache, 0o700)
+
+
+def interrupted_squash_clone(dest: Path) -> bool:
+    """Whether a squash clone left stale pack locks but no worktree files."""
+    git_dir = dest / ".git"
+    pack = git_dir / "objects" / "pack"
+    markers = [*pack.glob("tmp_pack_*"), *pack.glob("*.pack"), *pack.glob("*.idx")]
+    markers.extend(path for path in (git_dir / "shallow", git_dir / "shallow.lock")
+                   if path.exists())
+    if not markers:
+        return False
+    if any(entry.name != ".git" for entry in dest.iterdir()):
+        return False
+    command_path = os.fsencode(str(dest))
+    for process in Path("/proc").iterdir() if Path("/proc").is_dir() else ():
+        if not process.name.isdigit():
+            continue
+        try:
+            argv = (process / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if argv and Path(os.fsdecode(argv[0])).name.startswith("git") \
+                and command_path in argv:
+            return False
+    stale_after = 10 * 60
+    if any(time.time() - marker.stat().st_mtime < stale_after for marker in markers):
+        return False
+    remove(dest)
+    return True
+
+
 def sync_branches(name: str, repo: Path) -> None:
     """Give every branch on origin a local branch, fast-forwarded to origin's.
 
@@ -1149,15 +1216,34 @@ def clone_repo(config: dict, name: str, item: dict) -> bool:
 
     if (dest / ".git").exists():
         if item.get("squash"):
-            note("·", GRAY, name, "already cloned")
+            has_head = has_commits(dest)
+            has_remote_refs = bool(git_lines(
+                ["for-each-ref", "--format=%(refname)", "refs/remotes/origin"], dest))
+            pack = dest / ".git" / "objects" / "pack"
+            incomplete = not has_head and (
+                has_remote_refs or any((dest / ".git" / marker).exists()
+                                       for marker in ("shallow", "shallow.lock"))
+                or any(any(pack.glob(pattern))
+                       for pattern in ("tmp_pack_*", "*.pack", "*.idx")))
+            if incomplete:
+                if interrupted_squash_clone(dest):
+                    note("▲", YELLOW, name,
+                         "removed an abandoned partial clone; retrying")
+                else:
+                    note("✖", RED, name,
+                         "incomplete clone is recent or has profile files; left it in place")
+                    return False
+            else:
+                note("·", GRAY, name, "already cloned")
+                return True
+        else:
+            fetched = git(["fetch", "--quiet", "--all", "--prune"], dest)
+            if fetched.returncode != 0:
+                note("✖", RED, name, f"fetch failed: {last_error(fetched)}")
+                return False
+            sync_branches(name, dest)
+            note("✔", GREEN, name, "up to date with origin")
             return True
-        fetched = git(["fetch", "--quiet", "--all", "--prune"], dest)
-        if fetched.returncode != 0:
-            note("✖", RED, name, f"fetch failed: {last_error(fetched)}")
-            return False
-        sync_branches(name, dest)
-        note("✔", GREEN, name, "up to date with origin")
-        return True
 
     if dest.exists():
         note("✖", RED, name, f"{dest} exists but is not a git repo; move it away first")
@@ -1166,7 +1252,10 @@ def clone_repo(config: dict, name: str, item: dict) -> bool:
     note("●", CYAN, name, "cloning")
     dest.parent.mkdir(parents=True, exist_ok=True)
     depth = ["--depth", "1"] if item.get("squash") else []
-    clone = ["clone", *depth, source_of(name, item), str(dest)]
+    cache = (chrome_profile_cache(name, item)
+             if name == "google-cache" and item.get("squash") else None)
+    reference = ["--reference-if-able", str(cache)] if cache else []
+    clone = ["clone", *depth, *reference, source_of(name, item), str(dest)]
     ok = False
     try:
         cloned = git(clone, show=True)
@@ -1187,6 +1276,8 @@ def clone_repo(config: dict, name: str, item: dict) -> bool:
         ok = empty or "setup" not in item or run_lines(
             item["setup"], cwd=dest,
             extra=setup_environment(name, item, dest))
+        if ok and not empty and name == "google-cache" and item.get("squash"):
+            remember_chrome_profile(name, item, dest)
         if not ok:
             note("✖", RED, name, "setup failed")
             return False
@@ -1200,7 +1291,8 @@ def clone_repo(config: dict, name: str, item: dict) -> bool:
         note("✔", GREEN, name, "cloned; the repo is empty"
                                + (", its setup waits for a first commit"
                                   if "setup" in item else ""))
-        return start_empty_repo(name, item, dest)
+        started = start_empty_repo(name, item, dest)
+        return started
     note("✔", GREEN, name, "cloned")
     return True
 
