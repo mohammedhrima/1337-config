@@ -9,10 +9,12 @@ repos to clone at login and push at logout, and the order of every step.
 of this file only knows how to read it and carry it out.
 """
 
+import errno
 import getpass
 import json
 import os
 import re
+import stat
 import select
 import shlex
 import shutil
@@ -1309,6 +1311,40 @@ def has_commits(repo: Path) -> bool:
     return git(["rev-parse", "--quiet", "--verify", "HEAD"], repo).returncode == 0
 
 
+def _cannot_copy(path: Path) -> bool:
+    """A socket, fifo or device. rename can move it; a copy onto goinfre cannot."""
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        return True
+    return stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode) \
+        or stat.S_ISBLK(mode) or stat.S_ISCHR(mode)
+
+
+def _adopt_path(src: Path, dst: Path) -> None:
+    """Move `src` to `dst`. Across disks, skip files that cannot be copied,
+    then remove them so the source directory can disappear."""
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+    if src.is_symlink() or not src.is_dir():
+        if _cannot_copy(src):
+            src.unlink()
+        else:
+            shutil.move(str(src), str(dst))
+        return
+    dst.mkdir()
+    for child in sorted(src.iterdir()):
+        _adopt_path(child, dst / child.name)
+    for child in list(src.iterdir()):
+        if _cannot_copy(child):
+            child.unlink()
+    src.rmdir()
+
+
 def start_empty_repo(name: str, item: dict, repo: Path) -> bool:
     """Prepare the clone of a repo that has no branches on origin yet.
 
@@ -1326,7 +1362,7 @@ def start_empty_repo(name: str, item: dict, repo: Path) -> bool:
             note("✖", RED, name, f"{short(link)} is a git repo itself; move it away first")
             return False
         for entry in sorted(link.iterdir()):
-            shutil.move(str(entry), str(repo / entry.name))
+            _adopt_path(entry, repo / entry.name)
         link.rmdir()                      # empty now; the symlink takes its place
         note("✔", GREEN, name, f"the new repo took in everything from {short(link)}")
 
